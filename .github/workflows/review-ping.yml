@@ -1,0 +1,259 @@
+name: Review Ping
+
+on:
+  schedule:
+    - cron: '0 9 * * *'  # 9 AM UTC daily
+  workflow_dispatch:
+
+jobs:
+  ping-reviewers:
+    runs-on: depot-ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Ping reviewers on ready-for-review PRs
+        uses: actions/github-script@v7
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+        with:
+          github-token: ${{ secrets.PROJECT_A_GITHUB_TOKEN }}
+          script: |
+            const TARGET_OWNER = 'toloka-partners';
+            const TARGET_REPO  = 'project-a-virtual-company';
+
+            const LABEL_NAME = 'ready for review';
+            const ESCALATION_USERS = ['fatoloka', 'volkov', 'shumeev-andrei', 'vasya-t'];
+            const EXCLUDE_TEAMS = ['toloka'];
+            const PING_MARKER = '<!-- review-ping-bot -->';
+            const DISCORD_CHANNEL_ID = '1502005497509969940';
+
+            // GitHub username → Discord user ID
+            const GITHUB_TO_DISCORD = {
+              'shumeev-andrei': '1217524368805068867',
+              'chrnas01':       '923434502427119668',
+              'fatoloka':       '1324689704670597180',
+              'emavima':        '377025249646084096',
+              '007m':           '846038625421492254',
+              'azabirnik':      '1146002863852617739',
+              'volkov':         '1212326802886758413',
+            };
+
+            // GitHub escalation username → Discord user ID (subset of above)
+            const ESCALATION_DISCORD_IDS = {
+              'fatoloka':      '1324689704670597180',
+              'volkov':        '1212326802886758413',
+              'shumeev-andrei':'1217524368805068867',
+              'vasya-t':       '1306538112444399626',
+            };
+
+            async function sendDiscordMessage(content, mentionIds) {
+              const token = process.env.DISCORD_BOT_TOKEN;
+              if (!token) {
+                console.log('  No DISCORD_BOT_TOKEN set, skipping Discord ping');
+                return;
+              }
+              try {
+                const resp = await fetch(`https://discord.com/api/v10/channels/${DISCORD_CHANNEL_ID}/messages`, {
+                  method: 'POST',
+                  headers: {
+                    'Authorization': `Bot ${token}`,
+                    'Content-Type': 'application/json',
+                  },
+                  body: JSON.stringify({
+                    content,
+                    allowed_mentions: { users: mentionIds.filter(Boolean) },
+                  }),
+                });
+                if (!resp.ok) {
+                  console.log(`  Discord API error: ${resp.status} - ${await resp.text()}`);
+                }
+              } catch (e) {
+                console.log(`  Discord send failed: ${e.message}`);
+              }
+            }
+
+            // Count business days (Mon–Fri) between two dates, excluding the start day
+            function countBusinessDays(start, end) {
+              let count = 0;
+              const cur = new Date(start);
+              cur.setUTCHours(0, 0, 0, 0);
+              cur.setUTCDate(cur.getUTCDate() + 1); // start counting from the day after
+              const endDay = new Date(end);
+              endDay.setUTCHours(0, 0, 0, 0);
+              while (cur <= endDay) {
+                const dow = cur.getUTCDay();
+                if (dow !== 0 && dow !== 6) count++;
+                cur.setUTCDate(cur.getUTCDate() + 1);
+              }
+              return count;
+            }
+
+            const now = new Date();
+
+            // Fetch all open PRs with the label
+            const prs = await github.paginate(github.rest.pulls.list, {
+              owner: TARGET_OWNER,
+              repo: TARGET_REPO,
+              state: 'open',
+              per_page: 100,
+            });
+
+            const labeledPRs = prs.filter(pr =>
+              pr.labels.some(l => l.name === LABEL_NAME)
+            );
+
+            console.log(`Found ${labeledPRs.length} PR(s) with "${LABEL_NAME}" label`);
+
+            for (const pr of labeledPRs) {
+              console.log(`\nProcessing PR #${pr.number}: ${pr.title}`);
+
+              // Find when "ready for review" label was most recently applied
+              const events = await github.paginate(github.rest.issues.listEvents, {
+                owner: TARGET_OWNER,
+                repo: TARGET_REPO,
+                issue_number: pr.number,
+                per_page: 100,
+              });
+
+              const labelEvents = events
+                .filter(e => e.event === 'labeled' && e.label?.name === LABEL_NAME)
+                .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+
+              if (labelEvents.length === 0) {
+                console.log(`  No label event found, skipping`);
+                continue;
+              }
+
+              const labeledAt = new Date(labelEvents[0].created_at);
+              const businessDaysSinceLabel = countBusinessDays(labeledAt, now);
+              console.log(`  Label set ${businessDaysSinceLabel} business day(s) ago`);
+
+              if (businessDaysSinceLabel < 1) {
+                console.log(`  Less than 1 business day, skipping`);
+                continue;
+              }
+
+              // Skip if already reviewed since label was set
+              const reviews = await github.rest.pulls.listReviews({
+                owner: TARGET_OWNER,
+                repo: TARGET_REPO,
+                pull_number: pr.number,
+              });
+
+              const hasReview = reviews.data.some(r =>
+                r.state !== 'PENDING' && r.submitted_at && new Date(r.submitted_at) >= labeledAt
+              );
+
+              if (hasReview) {
+                console.log(`  Already reviewed since label was set, skipping`);
+                continue;
+              }
+
+              // Skip if already pinged today
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner: TARGET_OWNER,
+                repo: TARGET_REPO,
+                issue_number: pr.number,
+                per_page: 100,
+              });
+
+              const todayStart = new Date();
+              todayStart.setUTCHours(0, 0, 0, 0);
+
+              const alreadyPingedToday = comments.some(c =>
+                c.body.includes(PING_MARKER) && new Date(c.created_at) >= todayStart
+              );
+
+              if (alreadyPingedToday) {
+                console.log(`  Already pinged today, skipping`);
+                continue;
+              }
+
+              // Escalate if waiting more than 2 business days without review
+              const isEscalation = businessDaysSinceLabel >= 2;
+
+              // Build reviewer lists
+              // requested_reviewers is cleared once someone submits a review, so
+              // also fall back to anyone whose latest review is not APPROVED.
+              const explicitReviewerLogins = pr.requested_reviewers.map(r => r.login);
+
+              let fallbackReviewerLogins = [];
+              if (explicitReviewerLogins.length === 0) {
+                const latestReviewByUser = {};
+                for (const r of reviews.data) {
+                  if (!r.user || r.state === 'PENDING') continue;
+                  const existing = latestReviewByUser[r.user.login];
+                  if (!existing || new Date(r.submitted_at) > new Date(existing.submitted_at)) {
+                    latestReviewByUser[r.user.login] = r;
+                  }
+                }
+                fallbackReviewerLogins = Object.entries(latestReviewByUser)
+                  .filter(([, r]) => r.state !== 'APPROVED')
+                  .map(([login]) => login);
+              }
+
+              const reviewerLogins = explicitReviewerLogins.length > 0
+                ? explicitReviewerLogins
+                : fallbackReviewerLogins;
+
+              const teamMentions = (pr.requested_teams || [])
+                .filter(t => !EXCLUDE_TEAMS.includes(t.slug) && !EXCLUDE_TEAMS.includes(t.name))
+                .map(t => `@${t.name}`);
+
+              const userMentions = reviewerLogins.map(l => `@${l}`);
+              const reviewerMentions = [...userMentions, ...teamMentions];
+
+              // Build time label (business days)
+              const timeLabel = businessDaysSinceLabel === 1
+                ? '1 business day'
+                : `${businessDaysSinceLabel} business days`;
+
+              // ── GitHub comment ──────────────────────────────────────────
+              let body = PING_MARKER + '\n';
+              if (reviewerMentions.length > 0) {
+                body += `${reviewerMentions.join(' ')} `;
+              }
+              body += `⏰ It's been **${timeLabel}** since this PR was marked "ready for review" — please take a look!`;
+              if (isEscalation) {
+                const escalationMentions = ESCALATION_USERS.map(u => `@${u}`).join(' ');
+                body += `\n\n🚨 **Escalation** (no review after 2 business days): ${escalationMentions} — this PR needs attention!`;
+              }
+
+              await github.rest.issues.createComment({
+                owner: TARGET_OWNER,
+                repo: TARGET_REPO,
+                issue_number: pr.number,
+                body,
+              });
+
+              console.log(`  ✅ Posted ${isEscalation ? 'escalation' : 'reminder'} GitHub comment`);
+
+              // ── Discord message ─────────────────────────────────────────
+              const reviewerDiscordIds = reviewerLogins
+                .map(l => GITHUB_TO_DISCORD[l])
+                .filter(Boolean);
+
+              const discordMentions = reviewerDiscordIds.map(id => `<@${id}>`).join(' ');
+              const prLink = `https://github.com/${TARGET_OWNER}/${TARGET_REPO}/pull/${pr.number}`;
+
+              let discordMsg = discordMentions
+                ? `${discordMentions} `
+                : '';
+              discordMsg += `⏰ It's been **${timeLabel}** since [PR #${pr.number}: ${pr.title}](${prLink}) was marked "ready for review" — please take a look!`;
+
+              if (isEscalation) {
+                const escalationDiscordMentions = Object.values(ESCALATION_DISCORD_IDS)
+                  .map(id => `<@${id}>`)
+                  .join(' ');
+                discordMsg += `\n\n🚨 **Escalation** (no review after 2 business days): ${escalationDiscordMentions} — this PR needs attention!`;
+              }
+
+              const allMentionIds = [
+                ...reviewerDiscordIds,
+                ...(isEscalation ? Object.values(ESCALATION_DISCORD_IDS) : []),
+              ];
+
+              await sendDiscordMessage(discordMsg, allMentionIds);
+              console.log(`  ✅ Sent Discord message`);
+            }
